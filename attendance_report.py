@@ -17,6 +17,8 @@ import sys
 from pathlib import Path
 
 import pandas as pd
+from openpyxl.chart import BarChart, LineChart, Reference
+from openpyxl.formatting.rule import CellIsRule
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
@@ -99,7 +101,49 @@ def analyse(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
         ["Present but unassigned duty", len(unassigned)],
     ], columns=["Metric", "Value"])
 
-    cols = [c for c in df.columns if c != "Issue"] + ["Issue"]
+    # duplicate attendance rows for same guard/day
+    dup_mask = df.duplicated(subset=["Employee Id", "Date"], keep=False) & df["Date"].notna()
+    duplicates = df[dup_mask].sort_values(["Employee Id", "Date"])
+
+    # site shortage: guards required per location vs actually deployed (latest date)
+    required = {"Main Gate": 6, "Block A": 5, "Block B": 5, "Parking": 4}
+    latest = df["Date"].max()
+    today = df[(df["Date"] == latest) & (df["Status"] == "Present")]
+    shortage_rows = []
+    for loc, req in required.items():
+        deployed = int((today["Location"] == loc).sum())
+        shortage_rows.append([latest.date(), loc, req, deployed, max(req - deployed, 0),
+                              "SHORT" if deployed < req else "OK"])
+    shortage = pd.DataFrame(shortage_rows, columns=["Date", "Location", "Required", "Deployed", "Shortage", "Status"])
+
+    # reliever suggestions: unassigned present guards matched to short sites
+    pool = unassigned[unassigned["Date"] == latest][["Employee Id", "Employee Name", "Shift"]].values.tolist()
+    relievers, i = [], 0
+    for _, r in shortage[shortage["Shortage"] > 0].iterrows():
+        for _ in range(int(r["Shortage"])):
+            if i < len(pool):
+                relievers.append([pool[i][0], pool[i][1], pool[i][2], r["Location"], "Redeploy unassigned guard"])
+                i += 1
+            else:
+                relievers.append(["—", "No unassigned guard available", "", r["Location"], "Call reliever / short-term hire"])
+    relievers = pd.DataFrame(relievers, columns=["Employee Id", "Employee Name", "Shift", "Send To", "Action"])
+
+    # payroll estimate: daily wage by shift, half day = 50%, absent/leave unpaid
+    wage = {"Morning": 700, "Evening": 700, "Night": 850}
+    df["Pay"] = df.apply(lambda r: wage.get(r["Shift"], 700) * (1 if r["Status"] == "Present" else 0.5 if r["Status"] == "Half Day" else 0), axis=1)
+    payroll = df.groupby(["Employee Id", "Employee Name"], as_index=False).agg(
+        Days_Present=("Status", lambda s: (s == "Present").sum()),
+        Half_Days=("Status", lambda s: (s == "Half Day").sum()),
+        Absent=("Status", lambda s: (s == "Absent").sum()),
+        Estimated_Pay_INR=("Pay", "sum")).sort_values("Estimated_Pay_INR", ascending=False)
+
+    # weekly attendance trend
+    trend = df.dropna(subset=["Date"]).copy()
+    trend["Week"] = trend["Date"].dt.to_period("W").apply(lambda p: p.start_time)
+    trend = trend.groupby(["Week", "Status"]).size().unstack(fill_value=0).reset_index()
+    trend["Week"] = trend["Week"].dt.strftime("%d %b")
+
+    cols = [c for c in df.columns if c not in ("Issue", "Pay")] + ["Issue"]
     return {
         "Overview": overview,
         "Employee Summary": summary,
@@ -107,6 +151,11 @@ def analyse(df: pd.DataFrame) -> dict[str, pd.DataFrame]:
         "Incomplete Records": incomplete[cols],
         "Unassigned Duties": unassigned[cols],
         "Deployment": deployment,
+        "Site Shortage": shortage,
+        "Reliever Plan": relievers,
+        "Payroll Estimate": payroll,
+        "Weekly Trend": trend,
+        "Duplicates": duplicates[cols],
         "Clean Data": df[cols],
     }
 
@@ -138,6 +187,26 @@ def write_report(sheets: dict[str, pd.DataFrame], out: Path) -> None:
                         ws.cell(row=row, column=idx).fill = OK_FILL if v >= 90 else FLAG_FILL
 
 
+def add_charts(wb) -> None:
+    if "Weekly Trend" in wb.sheetnames:
+        ws = wb["Weekly Trend"]
+        chart = LineChart(); chart.title = "Weekly attendance trend"
+        for col in range(2, ws.max_column + 1):
+            chart.add_data(Reference(ws, min_col=col, min_row=2, max_row=ws.max_row), titles_from_data=True)
+        chart.set_categories(Reference(ws, min_col=1, min_row=3, max_row=ws.max_row))
+        ws.add_chart(chart, f"A{ws.max_row + 2}")
+    if "Deployment" in wb.sheetnames:
+        ws = wb["Deployment"]
+        chart = BarChart(); chart.title = "Staff deployed by location & duty"
+        chart.add_data(Reference(ws, min_col=3, min_row=2, max_row=ws.max_row), titles_from_data=True)
+        chart.set_categories(Reference(ws, min_col=1, min_row=3, max_row=ws.max_row))
+        ws.add_chart(chart, f"E2")
+    if "Site Shortage" in wb.sheetnames:
+        ws = wb["Site Shortage"]
+        ws.conditional_formatting.add(f"E3:E{ws.max_row}",
+            CellIsRule(operator="greaterThan", formula=["0"], fill=FLAG_FILL, font=Font(bold=True, color="9C0006")))
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("input", help="Raw attendance .xlsx or .csv file")
@@ -146,6 +215,8 @@ def main() -> None:
     df = load(Path(args.input))
     sheets = analyse(df)
     write_report(sheets, Path(args.output))
+    import openpyxl
+    wb = openpyxl.load_workbook(args.output); add_charts(wb); wb.save(args.output)
     print(f"Report written to {args.output}")
     print(sheets["Overview"].to_string(index=False))
 

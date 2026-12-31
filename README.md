@@ -28,3 +28,11 @@ python attendance_report.py sample_attendance.xlsx -o attendance_report.xlsx
 
 Formatting: titled sheets, styled headers, frozen panes, filters,
 auto-sized columns and colour flags for problem rows.
+
+## Advanced features
+- **Site Shortage** — required vs deployed guards per site on the latest date, shortage highlighted
+- **Reliever Plan** — unassigned present guards auto-matched to short-staffed sites; flags when a reliever/short-term hire must be called
+- **Payroll Estimate** — per-guard pay estimate from shift wages (night premium, half-day 50%)
+- **Weekly Trend** — present/absent/leave per week with a line chart
+- **Deployment chart** — bar chart of staff deployed by location & duty
+- **Duplicates** — same guard marked twice on one day
